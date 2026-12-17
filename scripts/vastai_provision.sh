@@ -1,1 +1,217 @@
+#!/bin/bash
+set -euo pipefail
 
+# Vast.ai provisioning / startup script for MiniMax H3 (INT8 pruned Ref2VA + 8-step PDD + FP16 Video VAE)
+# Can be used as Vast.ai PROVISIONING_SCRIPT or executed directly inside the container.
+
+LOCK_FILE="/tmp/vastai_h3_provision.lock"
+exec 9>"${LOCK_FILE}"
+flock -x 9
+
+COMFYUI_DIR="${COMFYUI_DIR:-${WORKSPACE:-/workspace}/ComfyUI}"
+
+detect_volume_root() {
+    if [ -n "${VOLUME_DIR:-}" ]; then
+        echo "${VOLUME_DIR}"
+        return
+    fi
+    if command -v mountpoint >/dev/null 2>&1 && mountpoint -q /workspace; then
+        echo "/workspace"
+        return
+    fi
+    for candidate in /mnt /volume /data /models; do
+        if command -v mountpoint >/dev/null 2>&1 && mountpoint -q "${candidate}"; then
+            echo "${candidate}"
+            return
+        fi
+    done
+    echo "${WORKSPACE:-/workspace}"
+}
+
+VOLUME_ROOT="$(detect_volume_root)"
+
+if [ -n "${MODELS_DIR:-}" ]; then
+    TARGET_MODELS_DIR="${MODELS_DIR}"
+elif [ "${VOLUME_ROOT}" = "${WORKSPACE:-/workspace}" ]; then
+    TARGET_MODELS_DIR="${COMFYUI_DIR}/models"
+else
+    TARGET_MODELS_DIR="${VOLUME_ROOT}/comfyui_models"
+fi
+
+echo "[h3-provision] COMFYUI_DIR=${COMFYUI_DIR}"
+echo "[h3-provision] VOLUME_ROOT=${VOLUME_ROOT}"
+echo "[h3-provision] TARGET_MODELS_DIR=${TARGET_MODELS_DIR}"
+
+mkdir -p \
+    "${COMFYUI_DIR}/models/diffusion_models" \
+    "${COMFYUI_DIR}/models/text_encoders" \
+    "${COMFYUI_DIR}/models/vae" \
+    "${COMFYUI_DIR}/models/loras" \
+    "${COMFYUI_DIR}/models/h3_adaln" \
+    "${COMFYUI_DIR}/input" \
+    "${TARGET_MODELS_DIR}/diffusion_models" \
+    "${TARGET_MODELS_DIR}/text_encoders" \
+    "${TARGET_MODELS_DIR}/vae" \
+    "${TARGET_MODELS_DIR}/loras" \
+    "${TARGET_MODELS_DIR}/h3_adaln"
+
+# Check free space on target volume (require ~46 GB total if starting empty)
+avail_kb="$(df -Pk "${TARGET_MODELS_DIR}" | awk 'NR==2 {print $4}')"
+echo "[h3-provision] Free space on ${TARGET_MODELS_DIR}: $((avail_kb / 1024 / 1024)) GiB"
+
+download_file() {
+    local url="$1"
+    local rel_path="$2"
+    local min_bytes="$3"
+    local expected_sha256="${4:-}"
+    local fallback_url="${5:-}"
+
+    local vol_dest="${TARGET_MODELS_DIR}/${rel_path}"
+    local comfy_dest="${COMFYUI_DIR}/models/${rel_path}"
+    local part_file="${vol_dest}.part"
+
+    mkdir -p "$(dirname "${vol_dest}")" "$(dirname "${comfy_dest}")"
+
+    # If file already exists on volume and meets minimum size, skip download
+    if [ -f "${vol_dest}" ]; then
+        local cur_size
+        cur_size="$(stat -c%s "${vol_dest}" 2>/dev/null || echo 0)"
+        if [ "${cur_size}" -ge "${min_bytes}" ]; then
+            echo "[h3-provision] Already exists (${cur_size} bytes): ${vol_dest}"
+            rm -f "${part_file}"
+            if [ "${vol_dest}" != "${comfy_dest}" ]; then
+                ln -sfn "${vol_dest}" "${comfy_dest}"
+            fi
+            return 0
+        else
+            echo "[h3-provision] Removing incomplete file (${cur_size} < ${min_bytes} bytes): ${vol_dest}"
+            rm -f "${vol_dest}"
+        fi
+    fi
+
+    # Check whether file has at least enough free space for this asset
+    local free_bytes
+    free_bytes="$(df -PB1 "$(dirname "${vol_dest}")" | awk 'NR==2 {print $4}')"
+    if [ "${free_bytes}" -lt "${min_bytes}" ]; then
+        echo "[h3-provision] ERROR: Not enough free space on $(dirname "${vol_dest}") (free=${free_bytes}B, need>=${min_bytes}B)" >&2
+        return 1
+    fi
+
+    local auth_header=()
+    if [ -n "${HF_TOKEN:-}" ] && [[ "${url}" == *"huggingface.co"* ]]; then
+        auth_header=(--header="Authorization: Bearer ${HF_TOKEN}")
+    fi
+
+    echo "[h3-provision] Downloading -> ${vol_dest}"
+    local ok=0
+    if command -v aria2c >/dev/null 2>&1; then
+        if aria2c \
+            --console-log-level=warn \
+            --summary-interval=30 \
+            --continue=true \
+            --allow-overwrite=true \
+            --auto-file-renaming=false \
+            --file-allocation=none \
+            --max-connection-per-server=8 \
+            --split=8 \
+            --min-split-size=4M \
+            --max-tries=5 \
+            --retry-wait=5 \
+            "${auth_header[@]}" \
+            --dir="$(dirname "${part_file}")" \
+            --out="$(basename "${part_file}")" \
+            "${url}"; then
+            ok=1
+        fi
+    fi
+
+    if [ "${ok}" -eq 0 ]; then
+        local curl_auth=()
+        if [ -n "${HF_TOKEN:-}" ] && [[ "${url}" == *"huggingface.co"* ]]; then
+            curl_auth=(-H "Authorization: Bearer ${HF_TOKEN}")
+        fi
+        if curl -fL -C - --retry 5 --retry-delay 5 "${curl_auth[@]}" -o "${part_file}" "${url}"; then
+            ok=1
+        elif [ -n "${fallback_url}" ]; then
+            echo "[h3-provision] Primary URL failed, trying fallback..."
+            rm -f "${part_file}"
+            if curl -fL --retry 5 --retry-delay 5 -o "${part_file}" "${fallback_url}"; then
+                ok=1
+            fi
+        fi
+    fi
+
+    if [ "${ok}" -ne 1 ] || [ ! -f "${part_file}" ]; then
+        echo "[h3-provision] ERROR: Failed downloading ${url}" >&2
+        return 1
+    fi
+
+    local dl_size
+    dl_size="$(stat -c%s "${part_file}" 2>/dev/null || echo 0)"
+    if [ "${dl_size}" -lt "${min_bytes}" ]; then
+        echo "[h3-provision] ERROR: Downloaded file too small (${dl_size} < ${min_bytes}): ${part_file}" >&2
+        return 1
+    fi
+
+    if [ -n "${expected_sha256}" ]; then
+        echo "[h3-provision] Verifying SHA256 for $(basename "${vol_dest}")..."
+        echo "${expected_sha256}  ${part_file}" | sha256sum -c -
+    fi
+
+    mv -f "${part_file}" "${vol_dest}"
+
+    if [ "${vol_dest}" != "${comfy_dest}" ]; then
+        # Avoid leaving a duplicate real file on container disk
+        [ -f "${comfy_dest}" ] && [ ! -L "${comfy_dest}" ] && rm -f "${comfy_dest}"
+        ln -sfn "${vol_dest}" "${comfy_dest}"
+    fi
+}
+
+# 1. Diffusion model: MiniMax H3 Ref2VA INT8 pruned ConvRot (~20.97 GB)
+download_file \
+    "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors" \
+    "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors" \
+    19000000000
+
+# 2. Text encoder: Qwen3-VL 32B NVFP4 AWQ (~15.69 GB)
+download_file \
+    "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors" \
+    "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors" \
+    14000000000
+
+# 3. Video VAE FP16 (~5.21 GB)
+download_file \
+    "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_video_vae_fp16.safetensors" \
+    "vae/minimax_h3_video_vae_fp16.safetensors" \
+    4800000000
+
+# 4. Audio VAE FP32 (~605 MB)
+download_file \
+    "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_audio_vae_fp32.safetensors" \
+    "vae/minimax_h3_audio_vae_fp32.safetensors" \
+    500000000
+
+# 5. PDD 8-step Ref2VA LoRA (~1.66 GB)
+download_file \
+    "https://huggingface.co/aptech0081/MiniMax-H3-PDD-ComfyUI/resolve/main/minimax_h3_ref2va_pdd_acc_8step_comfyui.safetensors" \
+    "loras/minimax_h3_ref2va_pdd_acc_8step_comfyui.safetensors" \
+    1500000000
+
+# 6. Small AdaLN basis grid required by H3PowerLoraStack to rebase dense PDD LoRA onto pruned INT8 base (~5.26 MB)
+download_file \
+    "https://raw.githubusercontent.com/Larryvrh/ComfyUI-MiniMax-H3-Turbo/a7624b4c00626a8ae7e78860769389d706565190/h3_silu_temb_grid.safetensors" \
+    "h3_adaln/h3_silu_temb_grid.safetensors" \
+    4000000 \
+    "30eb3c2cc7fb6b470d9717ff840d359313ac27cd64b705e32da1baa10f72d6a8" \
+    "https://huggingface.co/deAPI-ai/minimax-h3-33b-int8/resolve/main/loras/h3_silu_temb_grid.safetensors"
+
+# 7. Sample workflow input images if missing
+for img in red_superboy_on_city_roof.png mecha_dragon_lightning.png; do
+    if [ ! -s "${COMFYUI_DIR}/input/${img}" ]; then
+        curl -fL --retry 3 \
+            "https://raw.githubusercontent.com/Comfy-Org/workflow_templates/refs/heads/main/input/${img}" \
+            -o "${COMFYUI_DIR}/input/${img}"
+    fi
+done
+
+echo "[h3-provision] All MiniMax H3 models, PDD LoRA, AdaLN grid, and inputs are ready."
