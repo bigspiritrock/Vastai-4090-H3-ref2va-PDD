@@ -1,4 +1,6 @@
 #!/bin/bash
+# Sourced by Vast.ai boot_default.sh — run inside a subshell so set -euo pipefail never leaks.
+(
 set -euo pipefail
 
 SRC_COMFY="/opt/workspace-internal/ComfyUI"
@@ -61,3 +63,4 @@ for img in red_superboy_on_city_roof.png mecha_dragon_lightning.png; do
         cp "${SRC_COMFY}/input/${img}" "${DST_COMFY}/input/${img}"
     fi
 done
+)
