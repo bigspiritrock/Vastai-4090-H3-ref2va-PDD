@@ -41,11 +41,14 @@ if "Comfy.ColorPalette" not in data:
 PY
 fi
 
-# Ensure workflow JSON, AdaLN grid, and workflow sample inputs exist
-if [ ! -f "${DST_COMFY}/user/default/workflows/PDD_video_minimax_h3_r2v.json" ]; then
-    cp "${SRC_COMFY}/user/default/workflows/PDD_video_minimax_h3_r2v.json" \
-       "${DST_COMFY}/user/default/workflows/PDD_video_minimax_h3_r2v.json"
-fi
+# Ensure workflow JSON(s), AdaLN grid, and workflow sample inputs exist
+for wf in "${SRC_COMFY}/user/default/workflows/"*.json; do
+    [ -e "${wf}" ] || continue
+    wf_base="$(basename "${wf}")"
+    if [ ! -f "${DST_COMFY}/user/default/workflows/${wf_base}" ]; then
+        cp "${wf}" "${DST_COMFY}/user/default/workflows/${wf_base}"
+    fi
+done
 
 mkdir -p "${DST_COMFY}/models/h3_adaln" "${DST_COMFY}/input"
 if [ ! -s "${DST_COMFY}/models/h3_adaln/h3_silu_temb_grid.safetensors" ]; then
