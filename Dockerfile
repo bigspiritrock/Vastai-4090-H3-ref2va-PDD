@@ -106,8 +106,11 @@ COPY scripts/vastai_provision.sh /usr/local/bin/vastai_provision.sh
 
 RUN chmod +x \
         /opt/supervisor-scripts/comfyui.sh \
+        /etc/vast_boot.d/05-comfyui-env.sh \
         /etc/vast_boot.d/50-sync-h3-assets.sh \
         /usr/local/bin/vastai_provision.sh && \
     if command -v env-hash >/dev/null 2>&1; then env-hash > /.env_hash; fi
+
+EXPOSE 1111 8080 8188 8384 18188
 
 EXPOSE 8188 18188
