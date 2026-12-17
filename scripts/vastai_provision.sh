@@ -2,7 +2,6 @@
 set -euo pipefail
 
 # Vast.ai provisioning / startup script for MiniMax H3 (INT8 pruned Ref2VA + 8-step PDD + FP16 Video VAE)
-# Can be used as Vast.ai PROVISIONING_SCRIPT or executed directly inside the container.
 
 LOCK_FILE="/tmp/vastai_h3_provision.lock"
 exec 9>"${LOCK_FILE}"
@@ -10,21 +9,43 @@ flock -x 9
 
 COMFYUI_DIR="${COMFYUI_DIR:-${WORKSPACE:-/workspace}/ComfyUI}"
 
+is_mounted_dir() {
+    local d="$1"
+    [ -d "${d}" ] || return 1
+    local mnt
+    mnt="$(df -P "${d}" 2>/dev/null | awk 'NR==2 {print $6}')"
+    [ "${mnt}" = "${d}" ]
+}
+
 detect_volume_root() {
     if [ -n "${VOLUME_DIR:-}" ]; then
         echo "${VOLUME_DIR}"
         return
     fi
-    if command -v mountpoint >/dev/null 2>&1 && mountpoint -q /workspace; then
-        echo "/workspace"
-        return
-    fi
-    for candidate in /mnt /volume /data /models; do
-        if command -v mountpoint >/dev/null 2>&1 && mountpoint -q "${candidate}"; then
+
+    # Standard Vast.ai mount points (/workspace when configured in template, /data when added via Search UI)
+    for candidate in /workspace /data /mnt /volume /models /root/volume; do
+        if is_mounted_dir "${candidate}"; then
             echo "${candidate}"
             return
         fi
     done
+
+    # Auto-detect any other mounted volume (pick largest writable non-system mountpoint)
+    local best_mnt
+    best_mnt="$(df -PkP 2>/dev/null | awk '
+        NR>1 && $6 ~ /^\// &&
+        $6 != "/" &&
+        $6 !~ /^\/(dev|proc|sys|run|etc|usr|var|tmp|opt|boot|snap)(\/|$)/ {
+            if ($4 > max) { max = $4; mnt = $6 }
+        }
+        END { if (mnt != "") print mnt }
+    ')"
+    if [ -n "${best_mnt}" ]; then
+        echo "${best_mnt}"
+        return
+    fi
+
     echo "${WORKSPACE:-/workspace}"
 }
 
@@ -55,7 +76,17 @@ mkdir -p \
     "${TARGET_MODELS_DIR}/loras" \
     "${TARGET_MODELS_DIR}/h3_adaln"
 
-# Check free space on target volume (require ~46 GB total if starting empty)
+# Put ComfyUI output on the volume too if volume != /workspace and output dir is empty
+if [ "${VOLUME_ROOT}" != "${WORKSPACE:-/workspace}" ]; then
+    mkdir -p "${VOLUME_ROOT}/comfyui_output"
+    if [ ! -e "${COMFYUI_DIR}/output" ]; then
+        ln -sfn "${VOLUME_ROOT}/comfyui_output" "${COMFYUI_DIR}/output"
+    elif [ -d "${COMFYUI_DIR}/output" ] && [ ! -L "${COMFYUI_DIR}/output" ] && [ -z "$(ls -A "${COMFYUI_DIR}/output")" ]; then
+        rmdir "${COMFYUI_DIR}/output"
+        ln -sfn "${VOLUME_ROOT}/comfyui_output" "${COMFYUI_DIR}/output"
+    fi
+fi
+
 avail_kb="$(df -Pk "${TARGET_MODELS_DIR}" | awk 'NR==2 {print $4}')"
 echo "[h3-provision] Free space on ${TARGET_MODELS_DIR}: $((avail_kb / 1024 / 1024)) GiB"
 
@@ -72,7 +103,16 @@ download_file() {
 
     mkdir -p "$(dirname "${vol_dest}")" "$(dirname "${comfy_dest}")"
 
-    # If file already exists on volume and meets minimum size, skip download
+    # If file already exists in ComfyUI container dir but not yet on volume, move it instead of re-downloading
+    if [ "${vol_dest}" != "${comfy_dest}" ] && [ ! -f "${vol_dest}" ] && [ -f "${comfy_dest}" ] && [ ! -L "${comfy_dest}" ]; then
+        local existing_size
+        existing_size="$(stat -c%s "${comfy_dest}" 2>/dev/null || echo 0)"
+        if [ "${existing_size}" -ge "${min_bytes}" ]; then
+            echo "[h3-provision] Moving pre-existing file to volume: ${vol_dest}"
+            mv -f "${comfy_dest}" "${vol_dest}"
+        fi
+    fi
+
     if [ -f "${vol_dest}" ]; then
         local cur_size
         cur_size="$(stat -c%s "${vol_dest}" 2>/dev/null || echo 0)"
@@ -89,7 +129,6 @@ download_file() {
         fi
     fi
 
-    # Check whether file has at least enough free space for this asset
     local free_bytes
     free_bytes="$(df -PB1 "$(dirname "${vol_dest}")" | awk 'NR==2 {print $4}')"
     if [ "${free_bytes}" -lt "${min_bytes}" ]; then
@@ -161,7 +200,6 @@ download_file() {
     mv -f "${part_file}" "${vol_dest}"
 
     if [ "${vol_dest}" != "${comfy_dest}" ]; then
-        # Avoid leaving a duplicate real file on container disk
         [ -f "${comfy_dest}" ] && [ ! -L "${comfy_dest}" ] && rm -f "${comfy_dest}"
         ln -sfn "${vol_dest}" "${comfy_dest}"
     fi
@@ -197,7 +235,7 @@ download_file \
     "loras/minimax_h3_ref2va_pdd_acc_8step_comfyui.safetensors" \
     1500000000
 
-# 6. Small AdaLN basis grid required by H3PowerLoraStack to rebase dense PDD LoRA onto pruned INT8 base (~5.26 MB)
+# 6. Small AdaLN basis grid required by H3PowerLoraStack (~5.26 MB)
 download_file \
     "https://raw.githubusercontent.com/Larryvrh/ComfyUI-MiniMax-H3-Turbo/a7624b4c00626a8ae7e78860769389d706565190/h3_silu_temb_grid.safetensors" \
     "h3_adaln/h3_silu_temb_grid.safetensors" \
