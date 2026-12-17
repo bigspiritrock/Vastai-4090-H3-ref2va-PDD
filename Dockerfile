@@ -5,6 +5,8 @@ LABEL org.opencontainers.image.source="https://github.com/vastai/"
 LABEL org.opencontainers.image.description="ComfyUI v0.46.0 with MiniMax H3 (INT8 pruned Ref2VA + 8-step PDD + FP16 Video VAE), SageAttention 2.2.0, and Triton for RTX 4090/5090 on Vast.ai"
 LABEL maintainer="comfyui-minimax-h3"
 
+SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
+
 ARG COMFYUI_VERSION="v0.46.0"
 ARG SAGE_WHEEL_URL="https://github.com/kodxana/runpod-sageattention/releases/download/0.1.1/sageattention-2.2.0+torch2.10.0.cu130.sm90fix1-cp312-cp312-linux_x86_64.whl"
 ARG H3_GRID_URL="https://raw.githubusercontent.com/Larryvrh/ComfyUI-MiniMax-H3-Turbo/a7624b4c00626a8ae7e78860769389d706565190/h3_silu_temb_grid.safetensors"
@@ -18,8 +20,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PORTAL_CONFIG="localhost:1111:11111:/:Instance Portal|localhost:8188:18188:/:ComfyUI|localhost:8080:18080:/:Jupyter|localhost:8384:18384:/:Syncthing"
 
 # Install system dependencies (ffmpeg for SaveVideo/CreateVideo muxing, aria2 for fast zero-cache downloads)
-RUN set -euo pipefail && \
-    apt-get update && \
+RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         aria2 \
         ca-certificates \
@@ -35,64 +36,49 @@ RUN set -euo pipefail && \
     rm -rf /var/lib/apt/lists/*
 
 # Install ComfyUI v0.46.0 + custom nodes + Triton + premade SageAttention wheel into /venv/main
-RUN set -euo pipefail && \
-    . /venv/main/bin/activate && \
+RUN . /venv/main/bin/activate && \
     torch_version_pre="$(python -c 'import torch; print(torch.__version__)')" && \
     echo "Base PyTorch version: ${torch_version_pre}" && \
     python -c "import torch; assert torch.version.cuda is not None, 'Base PyTorch is not CUDA-enabled'" && \
-    python - <<'PY' > /tmp/torch-constraints.txt
-import importlib.metadata as m
-for pkg in ("torch", "torchvision", "torchaudio", "triton", "pytorch-triton"):
-    try:
-        print(f"{pkg}=={m.version(pkg)}")
-    except m.PackageNotFoundError:
-        pass
-PY
+    python -c 'import importlib.metadata as m; names = {"torch", "torchvision", "torchaudio", "triton", "pytorch-triton"}; print("\n".join(f"{d.name}=={d.version}" for d in m.distributions() if (d.name or "").lower() in names))' > /tmp/torch-constraints.txt && \
+    if command -v uv >/dev/null 2>&1; then \
+        PIP_CMD="uv pip install --no-cache --extra-index-url https://download.pytorch.org/whl/cu130 --index-strategy unsafe-best-match"; \
+    else \
+        PIP_CMD="python -m pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cu130"; \
+    fi && \
     mkdir -p /opt/workspace-internal && \
     git clone --depth 1 --branch "${COMFYUI_VERSION}" https://github.com/Comfy-Org/ComfyUI.git /opt/workspace-internal/ComfyUI && \
     cd /opt/workspace-internal/ComfyUI && \
-    uv pip install --no-cache \
-        --extra-index-url https://download.pytorch.org/whl/cu130 \
-        --index-strategy unsafe-best-match \
-        -c /tmp/torch-constraints.txt \
-        -r requirements.txt && \
+    ${PIP_CMD} -c /tmp/torch-constraints.txt -r requirements.txt && \
     if [ -f manager_requirements.txt ]; then \
-        uv pip install --no-cache \
-            --extra-index-url https://download.pytorch.org/whl/cu130 \
-            --index-strategy unsafe-best-match \
-            -c /tmp/torch-constraints.txt \
-            -r manager_requirements.txt; \
+        ${PIP_CMD} -c /tmp/torch-constraints.txt -r manager_requirements.txt; \
     fi && \
-    # Install required custom nodes
     cd /opt/workspace-internal/ComfyUI/custom_nodes && \
     git clone --depth 1 https://github.com/cicalooo/ComfyUI-H3-PowerLoraStack.git && \
     if [ -f ComfyUI-H3-PowerLoraStack/requirements.txt ]; then \
-        uv pip install --no-cache -c /tmp/torch-constraints.txt -r ComfyUI-H3-PowerLoraStack/requirements.txt; \
+        ${PIP_CMD} -c /tmp/torch-constraints.txt -r ComfyUI-H3-PowerLoraStack/requirements.txt; \
     fi && \
     git clone --depth 1 https://github.com/kijai/ComfyUI-KJNodes.git && \
-    uv pip install --no-cache -c /tmp/torch-constraints.txt -r ComfyUI-KJNodes/requirements.txt && \
-    # Ensure Triton is present without altering PyTorch 2.10.0+cu130
-    python -c "import triton; print('Existing Triton:', triton.__version__)" || \
-        uv pip install --no-cache -c /tmp/torch-constraints.txt triton && \
-    # Install premade SageAttention wheel (no-deps so torch 2.10.0+cu130 is untouched)
+    ${PIP_CMD} -c /tmp/torch-constraints.txt -r ComfyUI-KJNodes/requirements.txt && \
+    if ! python -c "import triton; print('Existing Triton:', triton.__version__)" >/dev/null 2>&1; then \
+        ${PIP_CMD} -c /tmp/torch-constraints.txt triton; \
+    fi && \
     SAGE_WHL="/tmp/$(basename "${SAGE_WHEEL_URL}")" && \
     curl -fSL "${SAGE_WHEEL_URL}" -o "${SAGE_WHL}" && \
-    uv pip install --no-cache --no-deps "${SAGE_WHL}" && \
+    if command -v uv >/dev/null 2>&1; then \
+        uv pip install --no-cache --no-deps "${SAGE_WHL}"; \
+    else \
+        python -m pip install --no-cache-dir --no-deps "${SAGE_WHL}"; \
+    fi && \
     rm -f "${SAGE_WHL}" /tmp/torch-constraints.txt && \
-    # Verify PyTorch version unchanged and key packages installed
     torch_version_post="$(python -c 'import torch; print(torch.__version__)')" && \
     [ "${torch_version_pre}" = "${torch_version_post}" ] || { \
         echo "ERROR: PyTorch changed from ${torch_version_pre} to ${torch_version_post}"; exit 1; \
     } && \
-    python -c "import torch, triton, comfy_kitchen, importlib.metadata as m; \
-        print('torch:', torch.__version__, 'cuda:', torch.version.cuda, \
-              'triton:', triton.__version__, \
-              'comfy-kitchen:', m.version('comfy-kitchen'), \
-              'sageattention:', m.version('sageattention'))"
+    python -c "import torch, triton, comfy_kitchen, importlib.metadata as m; print('torch:', torch.__version__, 'cuda:', torch.version.cuda, 'triton:', triton.__version__, 'comfy-kitchen:', m.version('comfy-kitchen'), 'sageattention:', m.version('sageattention'))"
 
 # Bake small required assets (AdaLN grid for PDD LoRA on pruned H3 + workflow sample input PNGs)
-RUN set -euo pipefail && \
-    mkdir -p \
+RUN mkdir -p \
         /opt/workspace-internal/ComfyUI/models/diffusion_models \
         /opt/workspace-internal/ComfyUI/models/text_encoders \
         /opt/workspace-internal/ComfyUI/models/vae \
@@ -108,13 +94,12 @@ RUN set -euo pipefail && \
     curl -fSL "https://raw.githubusercontent.com/Comfy-Org/workflow_templates/refs/heads/main/input/mecha_dragon_lightning.png" \
         -o /opt/workspace-internal/ComfyUI/input/mecha_dragon_lightning.png
 
-# Copy workflow, Vast.ai Supervisor/boot configs, Light Mode settings, and volume provisioning script
-COPY workflows/PDD_video_minimax_h3_r2v.json /opt/workspace-internal/ComfyUI/user/default/workflows/PDD_video_minimax_h3_r2v.json
+# Copy workflow(s), Vast.ai Supervisor/boot configs, Light Mode settings, and volume provisioning script
+COPY workflows/*.json /opt/workspace-internal/ComfyUI/user/default/workflows/
 COPY ROOT /
 COPY scripts/vastai_provision.sh /usr/local/bin/vastai_provision.sh
 
-RUN set -euo pipefail && \
-    chmod +x \
+RUN chmod +x \
         /opt/supervisor-scripts/comfyui.sh \
         /etc/vast_boot.d/50-sync-h3-assets.sh \
         /usr/local/bin/vastai_provision.sh && \
