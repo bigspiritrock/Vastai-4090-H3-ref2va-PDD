@@ -17,6 +17,11 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PIP_ROOT_USER_ACTION=ignore \
     COMFYUI_DIR="/workspace/ComfyUI" \
+    OPEN_BUTTON_PORT="1111" \
+    OPEN_BUTTON_TOKEN="1" \
+    JUPYTER_DIR="/" \
+    DATA_DIRECTORY="/workspace/" \
+    CADDY_HEADER_UP_LOCALHOST="18188" \
     PORTAL_CONFIG="localhost:1111:11111:/:Instance Portal|localhost:8188:18188:/:ComfyUI|localhost:8080:18080:/:Jupyter|localhost:8384:18384:/:Syncthing"
 
 # Install system dependencies (ffmpeg for SaveVideo/CreateVideo muxing, aria2 for fast zero-cache downloads)
