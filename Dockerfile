@@ -106,6 +106,7 @@ COPY scripts/vastai_provision.sh /usr/local/bin/vastai_provision.sh
 
 RUN chmod +x \
         /opt/supervisor-scripts/comfyui.sh \
+        /opt/supervisor-scripts/h3_provision.sh \
         /etc/vast_boot.d/05-comfyui-env.sh \
         /etc/vast_boot.d/50-sync-h3-assets.sh \
         /usr/local/bin/vastai_provision.sh && \
