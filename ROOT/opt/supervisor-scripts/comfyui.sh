@@ -7,7 +7,6 @@ utils=/opt/supervisor-scripts/utils
 
 COMFYUI_DIR="${COMFYUI_DIR:-${WORKSPACE:-/workspace}/ComfyUI}"
 
-# Wait briefly for Vast.ai first-boot workspace sync
 for _ in $(seq 1 60); do
     [ -f "${COMFYUI_DIR}/main.py" ] && break
     sleep 2
@@ -18,9 +17,9 @@ cd "${COMFYUI_DIR}"
 
 COMFYUI_LISTEN="${COMFYUI_LISTEN:-127.0.0.1}"
 COMFYUI_PORT="${COMFYUI_PORT:-18188}"
+COMFYUI_ARGS="${COMFYUI_ARGS:---disable-auto-launch --disable-xformers --enable-cors-header --enable-manager}"
 
 exec python main.py \
     --listen "${COMFYUI_LISTEN}" \
     --port "${COMFYUI_PORT}" \
-    --enable-manager \
-    ${COMFYUI_ARGS:-}
+    ${COMFYUI_ARGS}
